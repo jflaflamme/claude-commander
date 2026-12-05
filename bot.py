@@ -58,6 +58,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)   # its INFO lines carry the bot token in the URL
 logging.getLogger("claude_runner").setLevel(logging.DEBUG)
 logger = logging.getLogger(__name__)
 
@@ -2237,7 +2238,10 @@ def main() -> None:
     atexit.register(_release_pid)
 
     db.init_db()
-    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
+    # ROUTED_PORT set: behind telegram-bot-router (updates arrive from it, no polling)
+    routed_port = int(os.getenv("ROUTED_PORT", "0"))
+    builder = Application.builder().token(BOT_TOKEN).concurrent_updates(True)
+    app = (builder.updater(None) if routed_port else builder).build()
 
     # /start alias
     app.add_handler(CommandHandler("start", cmd_help))
@@ -2395,6 +2399,11 @@ def main() -> None:
     app.post_shutdown = post_shutdown
 
     logger.info("Claude Commander starting...")
+    if routed_port:
+        import routed
+        routed.run(app, port=routed_port, secret=os.getenv("ROUTER_SECRET", ""),
+                   commands=[(name, desc) for name, _, desc in COMMANDS])
+        return
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=DROP_PENDING,

@@ -1,0 +1,12 @@
+[Unit]
+Description=Claude Commander behind telegram-bot-router (@FlameAI_bot)
+After=network-online.target
+
+[Service]
+ExecStart=%h/Documents/repo/claude-commander/run-routed.sh
+Environment=PATH=%h/.local/bin:%h/go/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target
