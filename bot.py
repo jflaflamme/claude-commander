@@ -40,6 +40,8 @@ from claude_runner import (
     is_project_busy,
     reset_memory,
     match_project_by_description,
+    get_permission_key,
+    get_permission_resolved_at,
     resolve_permission,
     run_prompt_queued,
     scan_projects,
@@ -172,8 +174,10 @@ _FILE_EXTENSIONS = frozenset([
     ".md", ".log", ".tar", ".gz",
 ])
 _FILE_PATH_RE = re.compile(
+    # No spaces in the class: with them, "a.txt and /tmp/b.pdf" was read
+    # as one long path that never exists.
     r"(?<!\w)((?:/tmp|/home|/root|/var|/data|/opt)"
-    r"[\w./\-_ ]+\.(?:pdf|png|jpe?g|gif|webp|csv|xlsx"
+    r"[\w./\-]+\.(?:pdf|png|jpe?g|gif|webp|csv|xlsx"
     r"|docx|pptx?|txt|zip|svg|mp4|json|html"
     r"|py|js|ts|xml|ya?ml|md|log|tar|gz))",
     re.IGNORECASE,
@@ -181,29 +185,54 @@ _FILE_PATH_RE = re.compile(
 
 
 async def _send_files_from_result(
-    update: Update, result: str
+    target, result_dict: dict, project_name: str
 ) -> None:
-    """Detect file paths in result and send as Telegram attachments."""
-    paths = _FILE_PATH_RE.findall(result)
-    seen: set[str] = set()
-    for path in paths:
-        path = path.strip()
-        if path in seen:
+    """Send files that Claude created during this prompt as attachments.
+
+    A path is sent only if it was written during the prompt, sits under
+    /tmp or the project folder, and has no hidden component. Merely
+    naming a file (say ~/.claude.json, which a hostile README could
+    prompt for) is not enough to upload it to Telegram.
+    """
+    message = target.message if isinstance(target, Update) else target
+    result = result_dict.get("text", "")
+    started_at = result_dict.get("started_at")
+    if not message or not result or started_at is None:
+        return
+
+    roots = [Path("/tmp").resolve()]
+    project = db.get_project(project_name)
+    if project:
+        roots.append(Path(project["cwd"]).resolve())
+
+    seen: set[Path] = set()
+    for raw in _FILE_PATH_RE.findall(result):
+        try:
+            p = Path(raw.strip()).resolve()
+        except OSError:
             continue
-        seen.add(path)
-        p = Path(path)
-        if not p.exists() or not p.is_file():
+        if p in seen:
+            continue
+        seen.add(p)
+        root = next((r for r in roots if p.is_relative_to(r)), None)
+        if root is None:
+            continue
+        if any(part.startswith(".") for part in p.relative_to(root).parts):
+            continue
+        try:
+            if not p.is_file() or p.stat().st_mtime < started_at - 1:
+                continue
+        except OSError:
             continue
         ext = p.suffix.lower()
         try:
             with open(p, "rb") as f:
                 if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
-                    await update.message.reply_photo(photo=f)
+                    await message.reply_photo(photo=f)
                 else:
-                    await update.message.reply_document(document=f)
+                    await message.reply_document(document=f)
         except Exception as e:
-            logger.warning("Failed to send file %s: %s", path, e)
-
+            logger.warning("Failed to send file %s: %s", p, e)
 
 
 # --- Command registry ---
@@ -642,7 +671,7 @@ async def cmd_permissions(
                 "Usage: /permissions revoke <tool>"
             )
             return
-        tool = context.args[1]
+        tool = " ".join(context.args[1:])
         if db.revoke_tool(tool):
             await update.message.reply_text(
                 f"Revoked: {tool}"
@@ -659,7 +688,7 @@ async def cmd_permissions(
             "No saved permissions. Tap 'Always' to save."
         )
         return
-    lines = ["Allowed tools:"]
+    lines = ["Always allowed (project::tool):"]
     for t in tools:
         lines.append(f"  {t}")
     lines.append("\n/permissions revoke <name>")
@@ -898,11 +927,17 @@ def _make_heartbeat(
                         project_name, idle_secs,
                     )
 
-            # Hard timeout — auto-kill (skip if permission pending)
+            # Hard timeout — auto-kill (skip if permission pending).
+            # Counted from the last approval if there was one, so time
+            # spent waiting for the user is not charged to the task.
+            # loop.time() and time.monotonic() share the same clock.
+            run_since = max(
+                start_time, get_permission_resolved_at(project_name)
+            )
             if (
                 _heartbeat_enabled
                 and not perm_pending
-                and elapsed >= PROMPT_TIMEOUT
+                and now - run_since >= PROMPT_TIMEOUT
             ):
                 logger.warning(
                     "[%s] Hard timeout after %ds — killing",
@@ -1027,7 +1062,7 @@ async def _run_and_reply(
     await _send_result(
         update, result_text, project_name, suggested_actions
     )
-    await _send_files_from_result(update, result_text)
+    await _send_files_from_result(update, result_dict, project_name)
 
 
 # Need uuid for cancel IDs
@@ -1109,12 +1144,15 @@ async def callback_permission(
 
     logger.info("callback_permission: action=%s id=%s", action, request_id)
 
-    if action == "a" and len(parts) == 4:
-        tool_name = parts[3]
-        db.allow_tool(tool_name)
+    if action == "a":
+        perm_key = get_permission_key(request_id)
+        if not perm_key:
+            await cq.answer("Expired")
+            return
+        db.allow_tool(perm_key)
         resolved = resolve_permission(request_id, True)
         if resolved:
-            await cq.answer(f"Always: {tool_name}")
+            await cq.answer(f"Always: {perm_key.split('::', 1)[1]}")
             original = cq.message.text or ""
             await cq.edit_message_text(
                 f"{original}\n\n-> Always Allowed"
@@ -1626,7 +1664,7 @@ async def callback_quick_reply(
         )
 
     # Send any files Claude created
-    await _send_files_from_result(cq.message, result_text)
+    await _send_files_from_result(cq.message, result_dict, project_name)
 
 
 # --- Commander meta-project (bot self-management) ---

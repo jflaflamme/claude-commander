@@ -54,6 +54,20 @@ def init_db() -> None:
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
+    # "Always" approvals used to be saved by bare tool name ("Bash"),
+    # which approved that tool everywhere. They are now saved per
+    # project and narrower ("proj::Bash:git"). Old global entries would
+    # never match again, so drop them; the bot simply asks again.
+    dropped = conn.execute(
+        "DELETE FROM permissions WHERE tool_name NOT LIKE '%::%'"
+    ).rowcount
+    if dropped:
+        import logging
+        logging.getLogger(__name__).warning(
+            "Dropped %d old global 'Always' approval(s); "
+            "they are now asked again per project",
+            dropped,
+        )
     conn.commit()
     conn.close()
 

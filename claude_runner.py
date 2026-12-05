@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import time
 import uuid
 from pathlib import Path
@@ -44,12 +45,22 @@ _connect_locks: dict[str, asyncio.Lock] = {}
 # Running tasks per project (for cancel support)
 _running_tasks: dict[str, asyncio.Task] = {}
 
-# Pending permission requests: request_id -> (resolve_fn, anyio.Event)
-# Uses anyio.Event for compatibility with the SDK's anyio task groups
-_pending_permissions: dict[str, tuple[Callable, anyio.Event]] = {}
+# Pending permission requests:
+# request_id -> (resolve_fn, anyio.Event, permission key or None)
+# Uses anyio.Event for compatibility with the SDK's anyio task groups.
+# The key stays here rather than in callback_data: Telegram caps
+# callback_data at 64 bytes and long MCP tool names overflow it.
+_pending_permissions: dict[
+    str, tuple[Callable, anyio.Event, str | None]
+] = {}
 
 # Projects currently waiting for a permission decision
-_permission_waiting: set[str] = {}
+_permission_waiting: set[str] = set()
+
+# When the last permission decision came in, per project (monotonic).
+# The hard prompt timeout counts from here, so time spent waiting for
+# the user is never charged to the task.
+_permission_resolved_at: dict[str, float] = {}
 
 # Last activity timestamp per project (updated on every SDK message)
 _last_activity: dict[str, float] = {}
@@ -154,10 +165,11 @@ def _label_from_tool(tool: str, inp: dict) -> str:
 _SYSTEM_APPEND = (
     "\n\nYou are running inside a Telegram bot. "
     "Your text output is sent directly to the user's Telegram chat. "
-    "Any file paths you output (e.g. /tmp/report.pdf, /home/*/file.png) "
-    "are automatically detected and sent as Telegram attachments. "
-    "To send a file to the user, just create/save it and mention "
-    "its full path in your response — no extra steps needed.\n\n"
+    "To send a file to the user, save it under /tmp or the project "
+    "folder during this turn and mention its full absolute path "
+    "(no spaces in the path) in your response: it is then sent as a "
+    "Telegram attachment. Existing files, hidden paths and files "
+    "elsewhere are never sent.\n\n"
     "If you have 1-3 suggested next actions for the user, "
     "end your response with a line: "
     "SUGGESTED_ACTIONS: action1 | action2 | action3 "
@@ -201,6 +213,16 @@ def set_telegram_bot(bot, chat_id: int) -> None:
     _tg_chat_id = chat_id
 
 
+def get_permission_key(request_id: str) -> str | None:
+    """Return the 'Always' key of a pending request, if it has one."""
+    entry = _pending_permissions.get(request_id)
+    return entry[2] if entry else None
+
+
+def get_permission_resolved_at(project_name: str) -> float:
+    return _permission_resolved_at.get(project_name, 0.0)
+
+
 def resolve_permission(request_id: str, allowed: bool) -> bool:
     logger.info(
         "resolve_permission: id=%s allowed=%s pending=%s",
@@ -208,7 +230,7 @@ def resolve_permission(request_id: str, allowed: bool) -> bool:
     )
     entry = _pending_permissions.pop(request_id, None)
     if entry is not None:
-        resolve_fn, event = entry
+        resolve_fn, event, _key = entry
         if not event.is_set():
             resolve_fn(allowed)  # store result then set event
             logger.info("resolve_permission: event set for %s", request_id)
@@ -257,7 +279,9 @@ async def cancel_running(project_name: str) -> bool:
     if task and not task.done():
         logger.info("[%s] Cancelling task and disconnecting client", project_name)
         task.cancel()
-        await reset_client(project_name)
+        # Drop the subprocess but keep the saved session: cancelling a
+        # prompt should not wipe the conversation (/reset does that).
+        await disconnect_client(project_name)
         logger.info("[%s] Cancel complete", project_name)
         return True
     if drained:
@@ -328,6 +352,50 @@ def _tool_detail(tool_name: str, tool_input: dict) -> str:
     return ""
 
 
+# Shell syntax that chains or hides a second command. A command using any
+# of these never gets an "Always" key: approving `ls && rm -rf x` once
+# must not approve every future `ls ...`.
+_SHELL_CHAIN_RE = re.compile(r"[;&|`\n<>]|\$\(")
+
+
+def make_permission_key(
+    project_name: str, tool_name: str, tool_input: dict
+) -> str | None:
+    """Key under which an "Always" approval is saved, or None.
+
+    Scoped to the project, and narrower than the tool:
+    - Bash       -> "<project>::Bash:<program>" (simple commands only)
+    - Write/Edit -> "<project>::<tool>:<file_path>"
+    - others     -> "<project>::<tool>" (MCP tools are already specific)
+    """
+    if tool_name == "Bash":
+        cmd = (tool_input.get("command") or "").strip()
+        if not cmd or _SHELL_CHAIN_RE.search(cmd):
+            return None
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            return None
+        head = ""
+        for tok in tokens:
+            if "=" in tok and not tok.startswith("-"):
+                continue  # leading FOO=bar assignments
+            head = tok
+            break
+        if not head or head in ("sudo", "env", "xargs", "sh", "bash",
+                                "zsh", "eval", "exec", "nohup"):
+            return None
+        return f"{project_name}::Bash:{os.path.basename(head)}"
+    if tool_name in ("Write", "Edit", "NotebookEdit"):
+        path = tool_input.get("file_path") or tool_input.get(
+            "notebook_path", ""
+        )
+        if not path:
+            return None
+        return f"{project_name}::{tool_name}:{path}"
+    return f"{project_name}::{tool_name}"
+
+
 def _make_can_use_tool(project_name: str) -> Callable:
     """Create a can_use_tool callback that sends Telegram approval buttons."""
     async def can_use_tool(
@@ -335,11 +403,17 @@ def _make_can_use_tool(project_name: str) -> Callable:
         tool_input: dict[str, Any],
         context: ToolPermissionContext,
     ) -> PermissionResultAllow | PermissionResultDeny:
-        if db.is_tool_allowed(tool_name):
+        perm_key = make_permission_key(
+            project_name, tool_name, tool_input
+        )
+        if perm_key and db.is_tool_allowed(perm_key):
             return PermissionResultAllow()
 
         if not _tg_bot:
-            return PermissionResultAllow()
+            return PermissionResultDeny(
+                message="No way to ask the user for approval.",
+                interrupt=False,
+            )
 
         request_id = uuid.uuid4().hex[:8]
 
@@ -353,7 +427,7 @@ def _make_can_use_tool(project_name: str) -> Callable:
             result[0] = allowed
             event.set()
 
-        _pending_permissions[request_id] = (_resolve, event)
+        _pending_permissions[request_id] = (_resolve, event, perm_key)
         _permission_waiting.add(project_name)
 
         detail = _tool_detail(tool_name, tool_input)
@@ -364,17 +438,25 @@ def _make_can_use_tool(project_name: str) -> Callable:
         if detail:
             msg += f"\n{detail}"
 
-        buttons = InlineKeyboardMarkup([[
+        row = [
             InlineKeyboardButton(
                 "Allow once", callback_data=f"perm:y:{request_id}"
             ),
-            InlineKeyboardButton(
-                "Always", callback_data=f"perm:a:{request_id}:{tool_name}"
-            ),
-            InlineKeyboardButton(
-                "Deny", callback_data=f"perm:n:{request_id}"
-            ),
-        ]])
+        ]
+        if perm_key:
+            row.append(InlineKeyboardButton(
+                "Always", callback_data=f"perm:a:{request_id}"
+            ))
+        row.append(InlineKeyboardButton(
+            "Deny", callback_data=f"perm:n:{request_id}"
+        ))
+        buttons = InlineKeyboardMarkup([row])
+        if perm_key:
+            always_for = perm_key.split("::", 1)[1]
+            msg += (
+                f"\n<i>Always = {html.escape(always_for)} "
+                f"in this project</i>"
+            )
 
         try:
             await _tg_bot.send_message(
@@ -393,14 +475,25 @@ def _make_can_use_tool(project_name: str) -> Callable:
             )
             _pending_permissions.pop(request_id, None)
             _permission_waiting.discard(project_name)
-            return PermissionResultAllow()
+            # Fail closed: no prompt reached the user, so no approval.
+            return PermissionResultDeny(
+                message=(
+                    "Could not reach the user to approve this tool "
+                    "call, so it was not run."
+                ),
+                interrupt=False,
+            )
 
         logger.info(
             "[%s] Waiting for permission: tool=%s id=%s",
             project_name, tool_name, request_id,
         )
-        await event.wait()
-        _permission_waiting.discard(project_name)
+        try:
+            await event.wait()
+        finally:
+            _pending_permissions.pop(request_id, None)
+            _permission_waiting.discard(project_name)
+            _permission_resolved_at[project_name] = time.monotonic()
 
         logger.info(
             "[%s] Permission resolved: tool=%s allowed=%s",
@@ -434,7 +527,9 @@ def _build_options(
     )
     # USE_SUBSCRIPTION=true forces OAuth even when ANTHROPIC_API_KEY is set
     # in the environment (e.g. needed by other tools in the same process).
-    if os.getenv("USE_SUBSCRIPTION"):
+    if os.getenv("USE_SUBSCRIPTION", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    ):
         opts.env = {"ANTHROPIC_API_KEY": ""}
     if project_name:
         mcp = _load_filtered_mcp(project_name, cwd)
@@ -463,10 +558,39 @@ async def _get_client(
         if project_name in _clients:
             return _clients[project_name]
 
-        logger.info("[%s] Connecting...", project_name)
         opts = _build_options(cwd, project_name)
+        # Resume the saved conversation, so memory survives restarts,
+        # errors and the idle reaper. ClaudeSDKClient.query's session_id
+        # argument only labels a message; resuming needs options.resume.
+        saved = db.get_active_session(project_name)
+        if saved:
+            opts.resume = saved
+            logger.info(
+                "[%s] Connecting, resuming session %s...",
+                project_name, saved[:8],
+            )
+        else:
+            logger.info("[%s] Connecting...", project_name)
         client = ClaudeSDKClient(options=opts)
-        await client.connect()
+        try:
+            await client.connect()
+        except Exception:
+            if not saved:
+                raise
+            # The transcript may be gone (deleted, other machine):
+            # start a fresh conversation rather than fail forever.
+            logger.warning(
+                "[%s] Resume of %s failed, starting fresh",
+                project_name, saved[:8], exc_info=True,
+            )
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            db.reset_session(project_name)
+            opts.resume = None
+            client = ClaudeSDKClient(options=opts)
+            await client.connect()
         _clients[project_name] = client
 
         if isinstance(opts.mcp_servers, dict) and opts.mcp_servers:
@@ -635,13 +759,10 @@ async def run_prompt(
             except Exception:
                 pass
 
-    # Resume existing session if available
-    session_id = db.get_active_session(project_name) or "default"
-    if session_id != "default":
-        logger.info("[%s] Resuming session %s", project_name, session_id[:8])
+    started_at = time.time()
 
     try:
-        await client.query(prompt, session_id=session_id)
+        await client.query(prompt)
 
         result_text = ""
         async for message in client.receive_response():
@@ -662,52 +783,30 @@ async def run_prompt(
                 "[%s] Suggested actions: %s",
                 project_name, actions,
             )
-        return {"text": cleaned, "actions": actions}
+        return {
+            "text": cleaned, "actions": actions,
+            "started_at": started_at,
+        }
 
     except asyncio.CancelledError:
         logger.info("[%s] Cancelled", project_name)
         return {"text": "Cancelled.", "actions": []}
     except Exception as e:
-        logger.warning(
-            "[%s] Error: %s — reconnecting", project_name, e
-        )
-        # Preserve original session so we can restore on retry failure
-        original_session = session_id
+        # No automatic retry: the prompt may already have run commands
+        # (a deploy, a push, a sent message) before the error, and
+        # sending it again would run them twice. Drop the client so the
+        # next prompt reconnects, resuming the same saved session.
+        logger.exception("[%s] Error during prompt", project_name)
         await disconnect_client(project_name)
-        try:
-            client = await _get_client(project_name, cwd)
-            session_id = db.get_active_session(project_name) or "default"
-            await client.query(prompt, session_id=session_id)
-            result_text = ""
-            async for message in client.receive_response():
-                await _handle_message(
-                    message, project_name, _emit
-                )
-                if isinstance(message, ResultMessage):
-                    result_text = (
-                        message.result or "(no output)"
-                    )
-            db.touch_session(project_name)
-            cleaned, actions = _parse_suggested_actions(
-                result_text
-            )
-            return {"text": cleaned, "actions": actions}
-        except Exception as retry_err:
-            logger.exception(
-                "[%s] Retry failed", project_name
-            )
-            # Restore original session so next message resumes
-            # the conversation instead of the failed retry session
-            if original_session and original_session != "default":
-                db.save_session(project_name, original_session)
-                logger.info(
-                    "[%s] Restored original session %s",
-                    project_name, original_session[:8],
-                )
-            return {
-                "text": f"Error: {retry_err}",
-                "actions": [],
-            }
+        return {
+            "text": (
+                f"Error: {e}\n\nNothing was retried, since some steps "
+                "may already have run. The conversation is kept: "
+                "send your next message to continue."
+            ),
+            "actions": [],
+            "started_at": started_at,
+        }
 
 
 # Per-project prompt queues

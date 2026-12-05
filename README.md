@@ -194,7 +194,8 @@ Commands are auto-registered via the `@cmd()` decorator — adding a new command
 Each project gets a persistent `ClaudeSDKClient` connection. The CLI subprocess stays alive between prompts — no cold start overhead after the initial connection.
 
 - **Background warmup** — on bot startup, all registered projects connect in the background
-- **Full conversation memory** — Claude remembers everything within a session
+- **Full conversation memory** — the session id is saved and resumed on every reconnect, so the conversation survives bot restarts, errors, cancels and the idle disconnect. If the saved transcript is gone, a fresh session starts
+- **No automatic retry** — if a prompt fails midway, it is not sent again (steps may already have run); the next message continues the same conversation
 - **Auto-reconnect** — if a client dies, it reconnects on the next prompt
 - `/reset <project>` disconnects the client and starts a fresh conversation
 
@@ -229,12 +230,12 @@ The file path is included in the prompt so Claude can read or reference it. No e
 When Claude wants to use a tool that isn't pre-approved, the bot sends an inline keyboard to Telegram asking what to do:
 
 - **Allow once** — permits this single call and continues
-- **Always** — saves the permission to the database; future calls to the same tool are auto-approved without prompting
+- **Always** — saves the approval for this project only, and only as narrow as the call: `Bash:git` for a simple `git ...` command, `Edit:<file>` for one file, the exact tool for MCP. The prompt shows what "Always" will cover. Commands that chain or redirect (`&&`, `;`, `|`, `>`, `$(...)`) or start with `sudo`, `sh`, `eval` and the like never offer "Always".
 - **Deny** — rejects the call and tells Claude to try a different approach
 
-The bot waits **indefinitely** for your response — designed for phone-first use where you might not reply immediately. The prompt stays paused until you tap a button, no matter how long it takes.
+The bot waits **indefinitely** for your response — designed for phone-first use where you might not reply immediately. The prompt stays paused until you tap a button, and the prompt timeout restarts after each approval. If the approval request cannot be delivered to Telegram, the call is refused, never allowed.
 
-Use `/permissions` to list and revoke saved "Always" approvals.
+Use `/permissions` to list and revoke saved "Always" approvals (`/permissions revoke project::Bash:git`). Approvals saved by older versions were global per tool; they are dropped on upgrade and asked again.
 
 ## Features
 
