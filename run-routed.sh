@@ -12,7 +12,7 @@ until gpg-key-cached; do   # ~/.local/bin, from telegram-bot-router/bin; never p
   [[ -n "$said" ]] || { echo "waiting for gopass: GPG key locked"; said=1; }
   sleep 20
 done
-export TELEGRAM_BOT_TOKEN="$("$GOPASS" show -o "${TOKEN_ENTRY:-telegram-flameai-bot}")"
+export TELEGRAM_BOT_TOKEN="$("$GOPASS" show -o "${TOKEN_ENTRY:-telegram-tgsend-bot}")"
 export ROUTER_SECRET="$("$GOPASS" show -o "${SECRET_ENTRY:-telegram-flameai-router-secret}")"
 export ROUTED_PORT="${ROUTED_PORT:-8782}"
 export ADMIN_CHAT_ID="${ADMIN_CHAT_ID:-111799408}"
